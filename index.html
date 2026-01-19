@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Renpho Reader v2</title>
+    <style>
+        body { font-family: -apple-system, sans-serif; background: #f4f4f9; text-align: center; padding: 20px; color: #333; }
+        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin: 20px auto; max-width: 400px; }
+        #weight-display { font-size: 36px; font-weight: bold; color: #007bff; margin: 20px 0; min-height: 50px;}
+        button { background-color: #007bff; color: white; border: none; padding: 15px; font-size: 16px; border-radius: 8px; cursor: pointer; width: 100%; margin-bottom: 10px; }
+        button.disconnect { background-color: #dc3545; }
+        #log { text-align: left; background: #222; color: #0f0; padding: 10px; border-radius: 8px; height: 250px; overflow-y: scroll; font-family: monospace; font-size: 11px; margin-top: 20px; white-space: pre-wrap; word-wrap: break-word;}
+    </style>
+</head>
+<body>
+
+    <h1>Renpho Reader v2</h1>
+    
+    <div class="card">
+        <div id="status">未接続</div>
+        <div id="weight-display">-- kg</div>
+        <button id="connectBtn" onclick="connectToScale()">体重計をスキャンして接続</button>
+        <button id="disconnectBtn" onclick="disconnectFromScale()" class="disconnect" style="display:none;">切断</button>
+    </div>
+
+    <h3>詳細ログ (Debug)</h3>
+    <div id="log"></div>
+
+    <script>
+        let bluetoothDevice;
+        let infoCharacteristic;
+
+        function log(message) {
+            const logDiv = document.getElementById('log');
+            const time = new Date().toLocaleTimeString();
+            logDiv.innerHTML += `[${time}] ${message}\n`;
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+
+        function updateStatus(msg) {
+            document.getElementById('status').innerText = msg;
+        }
+
+        async function connectToScale() {
+            try {
+                log('スキャンを開始します...');
+                
+                // RENPHOおよび一般的なBLE体重計のUUIDを網羅的に指定
+                // acceptAllDevices: true を使う場合、アクセスしたい全てのUUIDを
+                // optionalServices に書く必要があります。
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    acceptAllDevices: true, 
+                    optionalServices: [
+                        "0000181b-0000-1000-8000-00805f9b34fb", // Body Composition
+                        "0000181d-0000-1000-8000-00805f9b34fb", // Weight Scale
+                        "0000ffe0-0000-1000-8000-00805f9b34fb", // RENPHO/Generic Custom 1
+                        "0000fff0-0000-1000-8000-00805f9b34fb"  // Generic Custom 2
+                    ]
+                });
+
+                bluetoothDevice.addEventListener('gattserverdisconnected', onDisconnected);
+                
+                log(`選択: "${bluetoothDevice.name}" (ID: ${bluetoothDevice.id})`);
+                updateStatus('接続試行中...');
+
+                const server = await bluetoothDevice.gatt.connect();
+                log('サーバー接続成功。サービスを探索します...');
+
+                const services = await server.getPrimaryServices();
+                log(`発見したサービス数: ${services.length}`);
+
+                let targetChar = null;
+
+                // 全サービス・全キャラクタリスティックを総当たりで探す
+                for (const service of services) {
+                    log(`Service: ${service.uuid}`);
+                    try {
+                        const characteristics = await service.getCharacteristics();
+                        for (const char of characteristics) {
+                            const props = [];
+                            if (char.properties.read) props.push("Read");
+                            if (char.properties.notify) props.push("Notify");
+                            if (char.properties.indicate) props.push("Indicate");
+                            if (char.properties.write) props.push("Write");
+                            
+                            log(` - Char: ${char.uuid.substring(0,8)}... [${props.join(',')}]`);
+
+                            // Notify（通知）を持っているものを接続対象候補にする
+                            if (char.properties.notify || char.properties.indicate) {
+                                targetChar = char;
+                                log(` ★ 通知可能キャラクタリスティックを発見!`);
+                                // ここでループを抜けないのは、他の候補もログに出すため
+                            }
+                        }
+                    } catch (err) {
+                        log(` - 取得エラー: ${err}`);
+                    }
+                }
+
+                if (!targetChar) {
+                    throw new Error("通知(Notify)可能なデータが見つかりませんでした。");
+                }
+
+                log(`接続対象: ${targetChar.uuid}`);
+                await targetChar.startNotifications();
+                targetChar.addEventListener('characteristicvaluechanged', handleDataChange);
+                
+                updateStatus('接続完了: 計測待機中');
+                document.getElementById('connectBtn').style.display = 'none';
+                document.getElementById('disconnectBtn').style.display = 'block';
+
+            } catch (error) {
+                log(`ERROR: ${error.name} - ${error.message}`);
+                // Bluefy特有のエラーコードの場合があるためオブジェクトごと表示
+                console.error(error);
+                updateStatus(`エラー発生: ${error.message}`);
+            }
+        }
+
+        function handleDataChange(event) {
+            const value = event.target.value;
+            let hexArr = [];
+            for (let i = 0; i < value.byteLength; i++) {
+                let byte = value.getUint8(i).toString(16).toUpperCase();
+                if (byte.length < 2) byte = '0' + byte;
+                hexArr.push(byte);
+            }
+            
+            const hexString = hexArr.join(' ');
+            log(`受信データ: ${hexString}`);
+
+            // --- 簡易解析ロジック ---
+            // ※RENPHOなど多くの独自体重計は "FFE1" というキャラクタリスティックからデータを送ります。
+            // データ形式は "A5 ... checksum" のようなバイナリであることが多いです。
+            
+            // とりあえず画面にHexを表示
+            document.getElementById('weight-display').innerHTML = 
+                `<span style="font-size:16px; word-break:break-all;">Hex: ${hexString}</span>`;
+
+            // RENPHOの一部モデルのパターン解析（仮）
+            // データが特定バイト以上で、特定ヘッダーの場合など
+            // 今後の解析のためにまずはログを取ることが最優先です
+        }
+
+        function onDisconnected(event) {
+            log('切断されました');
+            updateStatus('未接続');
+            resetUI();
+        }
+
+        function disconnectFromScale() {
+            if (bluetoothDevice && bluetoothDevice.gatt.connected) {
+                bluetoothDevice.gatt.disconnect();
+            }
+            resetUI();
+        }
+
+        function resetUI() {
+            document.getElementById('connectBtn').style.display = 'block';
+            document.getElementById('disconnectBtn').style.display = 'none';
+            document.getElementById('weight-display').innerHTML = '-- kg';
+        }
+    </script>
+</body>
+</html>
